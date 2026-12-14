@@ -50,9 +50,9 @@ for spec in a.specs:
         print(cls, c, ' '.join('%+.3f' % x for x in m[:5]), 'EncT %.1f DecT %.1f' % (m[5], m[6]))
     blocks.append((cls, rows, cc))
 def table(lang):
-    cap = (r'BD-rate (\%) of WARP-MC against the VTM-23.8 anchor on the first 2 seconds of the CTC sequences at QP 22, 27, 32, 37, and 42. Y is reported over All-QP, Low-QP (22 to 37), and High-QP (27 to 42), and U and V over All-QP. EncT and DecT are the ratios of the single-thread user times summed over the five QPs. Each class row is the average over the sequences of the class, and the overall row is the average over all sequences.'
+    cap = (r'BD-rate (\%) of WARP-MC against the VTM-23.8 anchor on the first 2 seconds of the CTC sequences at QP 22, 27, 32, 37, and 42. Y is reported over All-QP, Low-QP (22 to 37), and High-QP (27 to 42), and U and V over All-QP. EncT and DecT are the ratios of the user times summed over the five QPs, with one thread per process. The class B EncT is taken from the run that produced the bitstreams, in which 32 of the 50 encodes used the GPU implementation. Each class row is the average over the sequences of the class, and the overall row is the average over all sequences.'
            if lang == 'en' else
-           r'CTC 시퀀스의 처음 2초를 QP 22, 27, 32, 37, 42로 부호화하여 VTM-23.8 앵커 대비 WARP-MC의 BD-rate(\%)를 구한 결과. Y는 All-QP, Low-QP(22부터 37), High-QP(27부터 42)로, U와 V는 All-QP로 보고한다. EncT와 DecT는 다섯 QP에 대해 합한 단일 스레드 사용자 시간의 비이다. 클래스 행은 해당 클래스 시퀀스의 평균이고, 전체 행은 모든 시퀀스의 평균이다.')
+           r'CTC 시퀀스의 처음 2초를 QP 22, 27, 32, 37, 42로 부호화하여 VTM-23.8 앵커 대비 WARP-MC의 BD-rate(\%)를 구한 결과. Y는 All-QP, Low-QP(22부터 37), High-QP(27부터 42)로, U와 V는 All-QP로 보고한다. EncT와 DecT는 프로세스마다 스레드 하나로 실행하여 다섯 QP에 대해 합한 사용자 시간의 비이다. 클래스 B의 EncT는 비트스트림을 생성한 실행의 시간이며, 이 실행의 부호화 50건 중 32건은 GPU 구현을 사용하였다. 클래스 행은 해당 클래스 시퀀스의 평균이고, 전체 행은 모든 시퀀스의 평균이다.')
     ra, ldb, seqh, clsw = ('Random Access', 'Low Delay B', 'Sequence', 'Class %s') if lang == 'en' else ('임의 접근', '저지연 B', '시퀀스', '클래스 %s')
     # yvvyee: 영문판은 사용자가 손본 괘선(겹줄 \hline\hline, 머리행 사이 \cline{2-15}, \footnotesize 주석 처리)을 따른다. 한국어판은 기존 괘선.
     en = lang == 'en'; dbl = r'\hline\hline' if en else r'\hline'; mid = [r' \cline{2-15}'] if en else []
