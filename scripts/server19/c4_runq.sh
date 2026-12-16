@@ -1,12 +1,14 @@
 #!/bin/bash
+: "${WARPMC_CTC:?set WARPMC_CTC: CTC directory (orig/yuv, orig/cfg, vtm/ra_orig)}"
+: "${WARPMC_DEV:?set WARPMC_DEV: work root that holds the VTM trees and run directories}"
 # yvvyee: C4 축소 CTC 클래스 D (QP 목록 인자, 기본 22 27 32 37). 사용: c4_runq.sh anchor|model16 [threads] [parallel] ["QPS"]. anchor 모드는 c4/anchor 에 쓰며 기존 로그는 건너뜀.
 # 사용: c4_run.sh anchor|model [threads]   (앵커를 먼저 전부 돌린 뒤 모형을 돌린다. 작업 목록은 긴 것부터.)
 set -u
-[ -e /home/ywlee/dev/c4/HOLD ] && { echo "HOLD present, exit"; exit 0; }
+[ -e $WARPMC_DEV/c4/HOLD ] && { echo "HOLD present, exit"; exit 0; }
 MODE=$1; THR=${2:-1}; PAR=${3:-16}; QPS=${4:-"22 27 32 37"}
-ROOT=/home/ywlee/dev/c4; YUV=/home/ywlee/dataset/CTC/orig/yuv; CFG=/home/ywlee/dev/VTM-23.8/cfg
-ENC_A=/home/ywlee/dev/VTM-23.8/bin/EncoderAppStatic
-ENC_M=/home/ywlee/dev/VTM-23.8_nn/bin/EncoderAppStatic; DEC_M=/home/ywlee/dev/VTM-23.8_nn/bin/DecoderAppStatic
+ROOT=$WARPMC_DEV/c4; YUV=$WARPMC_CTC/orig/yuv; CFG=$WARPMC_DEV/VTM-23.8/cfg
+ENC_A=$WARPMC_DEV/VTM-23.8/bin/EncoderAppStatic
+ENC_M=$WARPMC_DEV/VTM-23.8_nn/bin/EncoderAppStatic; DEC_M=$WARPMC_DEV/VTM-23.8_nn/bin/DecoderAppStatic
 EXPORT=$ROOT/export_tile_c16
 FRAMES=32
 # 시퀀스: 이름 cfg이름 인트라주기(VTM CTC: 24/25/30 fps 32, 50/60 fps 64; GOP 32 의 배수여야 한다)

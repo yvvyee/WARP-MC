@@ -1,8 +1,9 @@
 #!/bin/bash
+: "${WARPMC_DEV:?set WARPMC_DEV: work root that holds the VTM trees and run directories}"
 # yvvyee: 12-14 block statistics for anchor and model bitstreams (classes given as argument), tracing decoders under stat/.
 # usage: blockstat_run.sh "B C D" [PAR=50]
 set -u
-D=/home/yvvyee/SSD1/dev; S=$D/stat; C=$D/c2s; OUT=$S/out; mkdir -p $OUT $S/fifo
+D=$WARPMC_DEV; S=$D/stat; C=$D/c2s; OUT=$S/out; mkdir -p $OUT $S/fifo
 CLASSES=${1:-"B C D"}; PAR=${2:-50}
 export D S C OUT VTM_NNINTERP_DIR=$D/c4/export_tile_c16 VTM_NNINTERP_THREADS=1
 one() {

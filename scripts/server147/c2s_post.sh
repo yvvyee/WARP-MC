@@ -1,4 +1,5 @@
 #!/bin/bash
+: "${WARPMC_DEV:?set WARPMC_DEV: work root that holds the VTM trees and run directories}"
 # yvvyee: 2초 프로토콜 사후 처리 (사용자 지시 11-04 17:45: EncT·DecT 모두 보고, 조건 명시).
 #  (1) GPU 로 부호화한 모형 스트림을 CPU 복호기(AVX-512 빌드)로 교차 복호해 부호화기 복원과 일치하는지 확인 → crosscheck.txt
 #  (2) DecT: 앵커 스트림은 VTM-23.8 복호기, 모형 스트림은 CPU 복호기로 1스레드 복호 user 시간 → dect.csv
@@ -6,7 +7,7 @@
 # 사용: c2s_post.sh "CLASSES" [parallel]
 set -u
 CLASSES=${1:-"D"}; PAR=${2:-40}
-ROOT=/home/yvvyee/SSD1/dev/c2s; B=/home/yvvyee/SSD1/dev
+ROOT=$WARPMC_DEV/c2s; B=$WARPMC_DEV
 DEC_A=$B/VTM-23.8/bin/DecoderAppStatic; DEC_M=$B/VTM-23.8_nn_avx512/bin/DecoderAppStatic; ENC_M=$B/VTM-23.8_nn_avx512/bin/EncoderAppStatic
 EXPORT=$B/c4/export_tile_c16; YUV=$B/ctc2s; CFG=$B/VTM-23.8/cfg
 mkdir -p $ROOT/post $ROOT/enct_cpu

@@ -1,0 +1,10 @@
+CMakeLists.txt
+source/App/EncoderApp/encmain.cpp
+source/Lib/CommonLib/LoopFilter.cpp
+source/Lib/CommonLib/LoopFilter.h
+source/Lib/DecoderLib/DecLib.cpp
+source/Lib/DecoderLib/DecPatchDump.cpp
+source/Lib/DecoderLib/DecPatchDump.h
+source/Lib/EncoderLib/EncGOP.cpp
+source/Lib/EncoderLib/InterpOracle.cpp
+source/Lib/EncoderLib/InterpOracle.h

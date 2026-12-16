@@ -1,4 +1,5 @@
 #!/bin/bash
+: "${WARPMC_DEV:?set WARPMC_DEV: work root that holds the VTM trees and run directories}"
 # yvvyee: c2s_post.sh 의 매개변수화판 (11-06). MODE 로 model(PROXY=0 실행) / model_proxy(PROXY=1 실행) 를 고른다.
 #  (1) GPU 로 부호화한 모형 스트림을 CPU 복호기로 교차 복호해 부호화기 복원(GPU 복호기 재복호)과 일치하는지 확인 → crosscheck_$MODE.txt
 #  (2) DecT: 앵커 스트림은 VTM-23.8 복호기, 모형 스트림은 CPU 복호기로 1스레드 복호 user 시간 → dect_$MODE.csv
@@ -8,7 +9,7 @@
 #   MODE=model_proxy : TAG=modelgpuproxy, DEC_G=VTM-23.8_nn_gpu_proxy, DEC_M/ENC_M=VTM-23.8_nn_gpu_proxy, PROXY=1
 set -u
 CLASSES=${1:-"D"}; PAR=${2:-40}; MODE=${MODE:-model}; SKIP_ENCT=${SKIP_ENCT:-0}
-ROOT=/home/yvvyee/SSD1/dev/c2s; B=/home/yvvyee/SSD1/dev
+ROOT=$WARPMC_DEV/c2s; B=$WARPMC_DEV
 if [ "$MODE" = model_proxy ]; then TAG=modelgpuproxy; T=$B/VTM-23.8_nn_gpu_proxy; DEC_G=$T/bin/DecoderAppStatic; DEC_M=$T/bin/DecoderAppStatic; ENC_M=$T/bin/EncoderAppStatic; export VTM_NNINTERP_PROXY=1
 else TAG=modelgpu; DEC_G=$B/VTM-23.8_nn_gpu/bin/DecoderAppStatic; DEC_M=$B/VTM-23.8_nn_avx512/bin/DecoderAppStatic; ENC_M=$B/VTM-23.8_nn_avx512/bin/EncoderAppStatic; export VTM_NNINTERP_PROXY=0; fi
 DEC_A=$B/VTM-23.8/bin/DecoderAppStatic

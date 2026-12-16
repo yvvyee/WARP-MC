@@ -1,19 +1,20 @@
 #!/bin/bash
+: "${WARPMC_DEV:?set WARPMC_DEV: work root that holds the VTM trees and run directories}"
 # yvvyee: c2s_run_gpu.sh 의 프록시판(11-05 결정: PROXY=1 채택). GPU·CPU 경로 모두 VTM-23.8_nn_gpu_proxy 한 바이너리, VTM_NNINTERP_PROXY=1, 출력 model_proxy/, 표지 modelgpuproxy.
 # 원본 설명: 작업 생성·skip·일치 검사 논리는 c2s_run.sh 와 같다.
 #   정렬(긴 작업 먼저) 후 앞 NG 건은 GPU 경로(VTM-23.8_nn_gpu, VTM_NNINTERP_GPU=1, 장치 = 순번 mod 2), 나머지는 CPU 경로(VTM-23.8_nn_avx512).
 #   GPU 작업은 MPS 환경(CUDA_MPS_PIPE_DIRECTORY=/tmp/mps_yvvyee)으로 실행. 출력은 model/ (앵커 비교용), 진행 기록 표지는 modelgpu.
 # 사용: c2s_run_gpu.sh "CLASSES" [NG=32] [PG=32] [PC=8] ["QPS"] [--dry]
 set -u
-[ -e /home/yvvyee/SSD1/dev/c2s/HOLD ] && { echo "HOLD present, exit"; exit 0; }
+[ -e $WARPMC_DEV/c2s/HOLD ] && { echo "HOLD present, exit"; exit 0; }
 CLASSES=${1:-"D"}; NG=${2:-32}; PG=${3:-32}; PC=${4:-8}; QPS=${5:-"22 27 32 37 42"}; DRY=${6:-}
 MODE=model_proxy; TAG=modelgpuproxy; THR=1
 ONLY=${ONLY:-}  # yvvyee: 11-13 ONLY=G 는 GPU 작업만, ONLY=C 는 CPU 작업만 실행(작업 배정은 같음). 표지는 [CLASSES G] / [CLASSES C].
 LBL="$CLASSES${ONLY:+ $ONLY}"
-ROOT=/home/yvvyee/SSD1/dev/c2s; YUV=/home/yvvyee/SSD1/dev/ctc2s; CFG=/home/yvvyee/SSD1/dev/VTM-23.8/cfg
-ENC_G=/home/yvvyee/SSD1/dev/VTM-23.8_nn_gpu_proxy/bin/EncoderAppStatic; DEC_G=/home/yvvyee/SSD1/dev/VTM-23.8_nn_gpu_proxy/bin/DecoderAppStatic
-ENC_C=/home/yvvyee/SSD1/dev/VTM-23.8_nn_gpu_proxy/bin/EncoderAppStatic; DEC_C=/home/yvvyee/SSD1/dev/VTM-23.8_nn_gpu_proxy/bin/DecoderAppStatic
-EXPORT=/home/yvvyee/SSD1/dev/c4/export_tile_c16
+ROOT=$WARPMC_DEV/c2s; YUV=$WARPMC_DEV/ctc2s; CFG=$WARPMC_DEV/VTM-23.8/cfg
+ENC_G=$WARPMC_DEV/VTM-23.8_nn_gpu_proxy/bin/EncoderAppStatic; DEC_G=$WARPMC_DEV/VTM-23.8_nn_gpu_proxy/bin/DecoderAppStatic
+ENC_C=$WARPMC_DEV/VTM-23.8_nn_gpu_proxy/bin/EncoderAppStatic; DEC_C=$WARPMC_DEV/VTM-23.8_nn_gpu_proxy/bin/DecoderAppStatic
+EXPORT=$WARPMC_DEV/c4/export_tile_c16
 export CUDA_MPS_PIPE_DIRECTORY=/tmp/mps_yvvyee CUDA_MPS_LOG_DIRECTORY=/tmp/mps_yvvyee_log VTM_NNINTERP_PROXY=1
 SEQS="D:BasketballPass_416x240_50:BasketballPass:50 D:BQSquare_416x240_60:BQSquare:60 D:BlowingBubbles_416x240_50:BlowingBubbles:50 D:RaceHorses_416x240_30:RaceHorses:30
 C:BasketballDrill_832x480_50:BasketballDrill:50 C:BQMall_832x480_60:BQMall:60 C:PartyScene_832x480_50:PartyScene:50 C:RaceHorses_832x480_30:RaceHorsesC:30

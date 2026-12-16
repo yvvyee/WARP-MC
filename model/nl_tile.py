@@ -14,7 +14,7 @@ from qkv_mc import QKVMC
 import bdof_replica as R
 
 torch.backends.cudnn.allow_tf32 = False; torch.backends.cuda.matmul.allow_tf32 = False
-BASE = '/home/ywlee/dev/oracle_runs'; REC = 4640; TW = 32; TT = 16
+BASE = os.environ.get('WARPMC_RUNS', '.'); REC = 4640; TW = 32; TT = 16
 dev = torch.device('cuda')
 SEED = int(os.environ.get('SEED', '0')); torch.manual_seed(SEED); np.random.seed(SEED)
 CH = int(os.environ.get('CH', '32')); DEPTH = int(os.environ.get('DEPTH', '5')); ND = int(os.environ.get('ND', '2')); STEP = float(os.environ.get('STEP', '2.0')); FILT = os.environ.get('FILT', '1') == '1'

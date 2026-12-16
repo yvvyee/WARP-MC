@@ -1,13 +1,14 @@
 #!/bin/bash
+: "${WARPMC_DEV:?set WARPMC_DEV: work root that holds the VTM trees and run directories}"
 # yvvyee: 2초 CTC (각 시퀀스 앞 2×fps 프레임, QP 22/27/32/37/42, RA·LDB, 클래스 E 는 LDB 만). 앵커 VTM-23.8, 모형 VTM-23.8_nn + export_tile_c16.
 # 사용: c2s_run.sh anchor|model "CLASSES" [threads] [parallel] ["QPS"]   예: c2s_run.sh model "D C E" 1 48 "22 27 32 37 42"
 set -u
-[ -e /home/yvvyee/SSD1/dev/c2s/HOLD ] && { echo "HOLD present, exit"; exit 0; }
+[ -e $WARPMC_DEV/c2s/HOLD ] && { echo "HOLD present, exit"; exit 0; }
 MODE=$1; CLASSES=${2:-"D"}; THR=${3:-1}; PAR=${4:-48}; QPS=${5:-"22 27 32 37 42"}
-ROOT=/home/yvvyee/SSD1/dev/c2s; YUV=/home/yvvyee/SSD1/dev/ctc2s; CFG=/home/yvvyee/SSD1/dev/VTM-23.8/cfg
-ENC_A=/home/yvvyee/SSD1/dev/VTM-23.8/bin/EncoderAppStatic
-ENC_M=/home/yvvyee/SSD1/dev/VTM-23.8_nn/bin/EncoderAppStatic; DEC_M=/home/yvvyee/SSD1/dev/VTM-23.8_nn/bin/DecoderAppStatic
-EXPORT=/home/yvvyee/SSD1/dev/c4/export_tile_c16
+ROOT=$WARPMC_DEV/c2s; YUV=$WARPMC_DEV/ctc2s; CFG=$WARPMC_DEV/VTM-23.8/cfg
+ENC_A=$WARPMC_DEV/VTM-23.8/bin/EncoderAppStatic
+ENC_M=$WARPMC_DEV/VTM-23.8_nn/bin/EncoderAppStatic; DEC_M=$WARPMC_DEV/VTM-23.8_nn/bin/DecoderAppStatic
+EXPORT=$WARPMC_DEV/c4/export_tile_c16
 # class:yuvname:per-seq cfg:fps  (frames = 2*fps, RA IntraPeriod 32 for 24/25/30 fps, 64 for 50/60 fps)
 SEQS="D:BasketballPass_416x240_50:BasketballPass:50 D:BQSquare_416x240_60:BQSquare:60 D:BlowingBubbles_416x240_50:BlowingBubbles:50 D:RaceHorses_416x240_30:RaceHorses:30
 C:BasketballDrill_832x480_50:BasketballDrill:50 C:BQMall_832x480_60:BQMall:60 C:PartyScene_832x480_50:PartyScene:50 C:RaceHorses_832x480_30:RaceHorsesC:30

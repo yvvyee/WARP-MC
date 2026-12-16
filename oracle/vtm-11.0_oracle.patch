@@ -1,0 +1,1260 @@
+diff --color -ruN a/source/App/EncoderApp/encmain.cpp b/source/App/EncoderApp/encmain.cpp
+--- a/source/App/EncoderApp/encmain.cpp	2020-12-01 02:50:22.000000000 +0900
++++ b/source/App/EncoderApp/encmain.cpp	2026-10-15 18:41:39.000000000 +0900
+@@ -42,6 +42,7 @@
+ 
+ #include "EncoderLib/EncLibCommon.h"
+ #include "EncApp.h"
++#include "EncoderLib/InterpOracle.h"
+ #include "Utilities/program_options_lite.h"
+ 
+ //! \ingroup EncoderApp
+@@ -83,6 +84,11 @@
+ 
+ int main(int argc, char* argv[])
+ {
++  // yvvyee: 오라클 통계 병합 평가 모드
++  if (getenv("VTM_ORACLE_EVAL"))
++  {
++    return InterpOracle::get().evalFiles(argc, argv);
++  }
+   // print information
+   fprintf( stdout, "\n" );
+   fprintf( stdout, "VVCSoftware: VTM Encoder Version %s ", VTM_VERSION );
+diff --color -ruN a/source/Lib/CommonLib/LoopFilter.cpp b/source/Lib/CommonLib/LoopFilter.cpp
+--- a/source/Lib/CommonLib/LoopFilter.cpp	2020-12-01 02:50:22.000000000 +0900
++++ b/source/Lib/CommonLib/LoopFilter.cpp	2026-10-20 11:17:09.000000000 +0900
+@@ -103,6 +103,8 @@
+ // ====================================================================================================================
+ // Public member functions
+ // ====================================================================================================================
++void (*g_lfBsHook)(int, int, int, int, int) = nullptr;   // yvvyee
++
+ void LoopFilter::create( const unsigned uiMaxCUDepth )
+ {
+   destroy();
+@@ -415,6 +417,7 @@
+           bS |= xGetBoundaryStrengthSingle( cu, edgeDir, localPos, CHANNEL_TYPE_CHROMA );
+         }
+         m_aapucBS[edgeDir][rasterIdx] = bS;
++        if (g_lfBsHook && cu.Y().valid()) g_lfBsHook(cu.slice->getPOC(), (int) edgeDir, localPos.x, localPos.y, bS & 3);   // yvvyee
+       }
+     }
+   }
+diff --color -ruN a/source/Lib/CommonLib/LoopFilter.h b/source/Lib/CommonLib/LoopFilter.h
+--- a/source/Lib/CommonLib/LoopFilter.h	2020-12-01 02:50:22.000000000 +0900
++++ b/source/Lib/CommonLib/LoopFilter.h	2026-10-20 11:17:09.000000000 +0900
+@@ -51,6 +51,9 @@
+ // Class definition
+ // ====================================================================================================================
+ 
++// yvvyee: 복호 덤프용 bS 수집 훅 (poc, edgeDir, x, y, 휘도 bS). 필터 동작은 바꾸지 않는다.
++extern void (*g_lfBsHook)(int poc, int edgeDir, int x, int y, int bs);
++
+ /// deblocking filter class
+ class LoopFilter
+ {
+diff --color -ruN a/source/Lib/DecoderLib/DecLib.cpp b/source/Lib/DecoderLib/DecLib.cpp
+--- a/source/Lib/DecoderLib/DecLib.cpp	2020-12-01 02:50:22.000000000 +0900
++++ b/source/Lib/DecoderLib/DecLib.cpp	2026-10-20 11:23:50.000000000 +0900
+@@ -37,6 +37,7 @@
+ 
+ #include "NALread.h"
+ #include "DecLib.h"
++#include "DecPatchDump.h"
+ 
+ #include "CommonLib/dtrace_next.h"
+ #include "CommonLib/dtrace_buffer.h"
+@@ -639,6 +640,8 @@
+       m_cReshaper.setRecReshaped(false);
+       m_cSAO.setReshaper(&m_cReshaper);
+   }
++  // yvvyee: 덤프 bS 훅이 첫 화면의 디블로킹 전에 설치되도록 인스턴스를 먼저 만든다
++  DecPatchDump::get();
+   // deblocking filter
+   m_cLoopFilter.loopFilterPic( cs );
+   CS::setRefinedMotionField(cs);
+@@ -656,6 +659,12 @@
+     m_cALF.ALFProcess(cs);
+   }
+ 
++  // yvvyee: stage 2b 패치 덤프 (VTM_DUMP_OUT 설정 시)
++  if (DecPatchDump::get().enabled())
++  {
++    DecPatchDump::get().processPicture(*m_pcPic, &m_cInterPred);
++  }
++
+   for (int i = 0; i < cs.pps->getNumSubPics() && m_targetSubPicIdx; i++)
+   {
+     // keep target subpic samples untouched, for other subpics mask their output sample value to 0
+diff --color -ruN a/source/Lib/DecoderLib/DecPatchDump.cpp b/source/Lib/DecoderLib/DecPatchDump.cpp
+--- a/source/Lib/DecoderLib/DecPatchDump.cpp	1970-01-01 09:00:00.000000000 +0900
++++ b/source/Lib/DecoderLib/DecPatchDump.cpp	2026-10-21 20:19:00.000000000 +0900
+@@ -0,0 +1,432 @@
++/* yvvyee: 비선형 오라클 측정용 4x4 블록 패치 덤프 (stage 2b, 측정 전용)
++ *
++ * 환경변수: VTM_DUMP_OUT(출력), VTM_DUMP_ORIG(원본 yuv), VTM_DUMP_INBD(원본 비트깊이 8/10), VTM_DUMP_RATE(표본 비율 1/k)
++ * 블록 선택과 층 정의는 EncoderLib/InterpOracle 과 같다(아핀, CIIP, GEO, BCW 비기본, WP 제외).
++ * 레코드(int16 x REC): stratum, sliceQP, POC, x, y, fx0, fy0, fx1, fy1, 0,
++ *   hyp0 DCTIF 12x12 (x4 고정소수), hyp1 DCTIF 12x12 (x4, 단방향은 0), 원본 4x4, VTM 실제 예측 4x4
++ * VTM_DUMP_INTWIN : 가설별 참조 정수 창 20x20 (좌상단 = 정수 MV 위치 - 8) 2개를 뒤에 붙인다 (1130)
++ * VTM_DUMP_CODEMAP: INTWIN 에 더해 확장 머리부 6개(imv, mergeFlag, 가설1 격자 오프셋, dPOC0, dPOC1, (w<<8)|h)와
++ *                   가설별 참조 부호화 구조 지도 20x20 (DecPatchDump.h 의 비트 배치) 2개를 붙인다 (1936)
++ */
++#include "DecPatchDump.h"
++#include "CommonLib/InterPrediction.h"
++#include "CommonLib/UnitTools.h"
++#include "CommonLib/CodingStructure.h"
++#include "CommonLib/Slice.h"
++#include "CommonLib/LoopFilter.h"
++#include <cstdlib>
++#include <cmath>
++#include <algorithm>
++#include <string>
++#include <iterator>
++
++static const int LUMA_C[16][8] = {
++  { 0, 0, 0, 64, 0, 0, 0, 0 },         { 0, 1, -3, 63, 4, -2, 1, 0 },     { -1, 2, -5, 62, 8, -3, 1, 0 },
++  { -1, 3, -8, 60, 13, -4, 1, 0 },     { -1, 4, -10, 58, 17, -5, 1, 0 },  { -1, 4, -11, 52, 26, -8, 3, -1 },
++  { -1, 3, -9, 47, 31, -10, 4, -1 },   { -1, 4, -11, 45, 34, -10, 4, -1 }, { -1, 4, -11, 40, 40, -11, 4, -1 },
++  { -1, 4, -10, 34, 45, -11, 4, -1 },  { -1, 4, -10, 31, 47, -9, 3, -1 }, { -1, 3, -8, 26, 52, -11, 4, -1 },
++  { 0, 1, -5, 17, 58, -10, 4, -1 },    { 0, 1, -4, 13, 60, -8, 3, -1 },   { 0, 1, -3, 8, 62, -5, 2, -1 },
++  { 0, 1, -2, 4, 63, -3, 1, 0 } };
++static const int ALT_HPEL[8] = { 0, 3, 9, 20, 20, 9, 3, 0 };
++
++DecPatchDump &DecPatchDump::get()
++{
++  static DecPatchDump inst;
++  return inst;
++}
++
++static void bsHook(int poc, int edgeDir, int x, int y, int bs) { DecPatchDump::get().noteBS(poc, edgeDir, x, y, bs); }
++
++void DecPatchDump::noteBS(int poc, int edgeDir, int x, int y, int bs)
++{
++  // 4x4 단위 좌표와 bS 를 묶어 보관 (y4<<13 | x4<<2 | bs), 지도 생성 시 전개
++  m_hookCalls[poc]++;
++  m_bs[edgeDir & 1][poc].push_back((uint32_t) (((y >> 2) << 13) | ((x >> 2) << 2) | (bs & 3)));
++}
++
++void DecPatchDump::buildMap(Picture &pic)
++{
++  CodingStructure &cs = *pic.cs;
++  const int W = pic.lwidth(), H = pic.lheight(), poc = pic.getPOC();
++  PicMap m;
++  m.w4 = (W + 3) >> 2; m.h4 = (H + 3) >> 2;
++  m.u.assign((size_t) m.w4 * m.h4, 0);
++  for (const CodingUnit *cu: cs.cus)
++  {
++    if (!cu->Y().valid()) continue;
++    const uint16_t intra = CU::isIntra(*cu) ? 1 : 0;
++    const uint16_t qp    = (uint16_t) std::min(63, std::max(0, (int) cu->qp));
++    int nTu = 0;
++    auto fill = [&](const Area &a, uint16_t cbf) {
++      const int x0 = a.x >> 2, y0 = a.y >> 2, x1 = std::min(m.w4, (int) (a.x + a.width + 3) >> 2), y1 = std::min(m.h4, (int) (a.y + a.height + 3) >> 2);
++      for (int uy = y0; uy < y1; uy++)
++        for (int ux = x0; ux < x1; ux++)
++        {
++          uint16_t v = (uint16_t) ((1 << 14) | (qp << 8) | (intra << 7) | (cbf << 6));
++          if (ux == x0) v |= 1;
++          if (uy == y0) v |= 2;
++          m.u[(size_t) uy * m.w4 + ux] = v;
++        }
++    };
++    for (const auto &tu: CU::traverseTUs(*cu))
++    {
++      if (!tu.Y().valid()) continue;
++      fill(tu.Y(), TU::getCbf(tu, COMPONENT_Y) ? 1 : 0);
++      nTu++;
++    }
++    if (nTu == 0) fill(cu->Y(), 0);
++  }
++  for (int d = 0; d < 2; d++)
++  {
++    auto it = m_bs[d].find(poc);
++    if (it == m_bs[d].end()) continue;
++    for (uint32_t e: it->second)
++    {
++      const int y4 = (int) (e >> 13), x4 = (int) ((e >> 2) & 0x7FF), bs = (int) (e & 3);
++      if (x4 < m.w4 && y4 < m.h4) m.u[(size_t) y4 * m.w4 + x4] |= (uint16_t) (bs << (d == 0 ? 2 : 4));
++    }
++    m_bs[d].erase(it);
++  }
++  {
++    // yvvyee: 진단 — 화면 단위 집계 (TU 좌측 경계 단위 수, 그중 bS>0, 훅 호출 수)
++    long long nEdge = 0, nBs = 0;
++    for (uint16_t v: m.u) { if (v & 1) { nEdge++; if ((v >> 2) & 3) nBs++; } }
++    fprintf(stderr, "CODEMAP poc %d units %zu tuLeftEdge %lld bsPos %lld hookCalls %lld intraSlice %d\n", poc, m.u.size(), nEdge, nBs, m_hookCalls[poc], cs.slice->isIntra() ? 1 : 0);
++    m_hookCalls.erase(poc);
++  }
++  if (const char *dd = getenv("VTM_CODEMAP_DUMP"))   // yvvyee: VTM-23.8_nn RefCodeMap 과 비트 비교용 POC 별 지도 파일
++  {
++    const std::string fn = std::string(dd) + "/poc_" + std::to_string(poc) + ".map";
++    if (FILE *fp = fopen(fn.c_str(), "wb"))
++    {
++      const int32_t hdr[2] = { m.w4, m.h4 };
++      fwrite(hdr, sizeof(int32_t), 2, fp); fwrite(m.u.data(), sizeof(uint16_t), m.u.size(), fp); fclose(fp);
++    }
++  }
++  m_maps[poc] = std::move(m);
++  // 오래된 항목 정리 (RA 참조 거리는 GOP 두 개 이내)
++  for (auto it = m_maps.begin(); it != m_maps.end();)
++    it = (std::abs(it->first - poc) > 96) ? m_maps.erase(it) : std::next(it);
++  for (int d = 0; d < 2; d++)
++    for (auto it = m_bs[d].begin(); it != m_bs[d].end();)
++      it = (std::abs(it->first - poc) > 96) ? m_bs[d].erase(it) : std::next(it);
++}
++
++DecPatchDump::DecPatchDump()
++{
++  const char *o = getenv("VTM_DUMP_OUT"), *g = getenv("VTM_DUMP_ORIG");
++  if (!o || !g)
++  {
++    return;
++  }
++  m_fp   = fopen(o, "wb");
++  m_orig = fopen(g, "rb");
++  if (!m_orig && m_fp)
++  {
++    fclose(m_fp);
++    m_fp = nullptr;
++  }
++  if (const char *e = getenv("VTM_DUMP_INBD")) m_inBd = atoi(e);
++  if (const char *e = getenv("VTM_DUMP_RATE")) m_rate = atoi(e);
++  m_intWin = getenv("VTM_DUMP_INTWIN") != nullptr;
++  m_codeMap = getenv("VTM_DUMP_CODEMAP") != nullptr;
++  m_tile    = getenv("VTM_DUMP_TILE") != nullptr;
++  if (m_tile) m_codeMap = true;
++  if (m_codeMap)
++  {
++    m_intWin   = true;
++    g_lfBsHook = bsHook;
++  }
++}
++
++DecPatchDump::~DecPatchDump()
++{
++  if (m_fp) { fclose(m_fp); fprintf(stderr, "DecPatchDump records %lld\n", m_nRec); }
++  if (m_orig) fclose(m_orig);
++}
++
++static void dctifWin(const CPelBuf &ref, int W, int H, int x0, int y0, const Mv &mv, bool alt, double *out)
++{
++  const int S  = DecPatchDump::WS, R = DecPatchDump::RW;
++  const int ix = x0 + (mv.getHor() >> 4), fx = mv.getHor() & 15;
++  const int iy = y0 + (mv.getVer() >> 4), fy = mv.getVer() & 15;
++  const int *cx = (alt && fx == 8) ? ALT_HPEL : LUMA_C[fx];
++  const int *cy = (alt && fy == 8) ? ALT_HPEL : LUMA_C[fy];
++  double tmp[DecPatchDump::WS + 7][DecPatchDump::WS];
++  for (int r = 0; r < S + 7; r++)
++  {
++    const int yy = std::min(std::max(iy - R + r - 3, 0), H - 1);
++    for (int c = 0; c < S; c++)
++    {
++      double acc = 0;
++      for (int k = 0; k < 8; k++)
++      {
++        const int xx = std::min(std::max(ix - R + c + k - 3, 0), W - 1);
++        acc += cx[k] * (double) ref.at(xx, yy);
++      }
++      tmp[r][c] = acc / 64.0;
++    }
++  }
++  for (int r = 0; r < S; r++)
++    for (int c = 0; c < S; c++)
++    {
++      double acc = 0;
++      for (int k = 0; k < 8; k++) acc += cy[k] * tmp[r + k][c];
++      out[r * S + c] = acc / 64.0;
++    }
++}
++
++static inline int16_t q4(double v)
++{
++  double r = std::round(v * 4.0);
++  return (int16_t) std::min(32767.0, std::max(-32768.0, r));
++}
++
++void DecPatchDump::processPicture(Picture &pic, InterPrediction *interPred)
++{
++  if (!m_fp)
++  {
++    return;
++  }
++  CodingStructure &cs = *pic.cs;
++  if (m_codeMap) buildMap(pic);   // 인트라 화면도 참조가 되므로 먼저 지도를 만든다
++  if (cs.slice->isIntra())
++  {
++    return;
++  }
++  const int W = pic.lwidth(), H = pic.lheight(), poc = pic.getPOC();
++  // 원본 휘도 읽기 (4:2:0, 프레임 인덱스 = POC)
++  const int    bps   = m_inBd > 8 ? 2 : 1;
++  const long long frameBytes = (long long) W * H * 3 / 2 * bps;
++  m_origY.resize((size_t) W * H);
++  fseeko(m_orig, (off_t) frameBytes * poc, SEEK_SET);
++  if (bps == 1)
++  {
++    std::vector<uint8_t> buf((size_t) W * H);
++    if (fread(buf.data(), 1, buf.size(), m_orig) != buf.size()) return;
++    for (size_t i = 0; i < buf.size(); i++) m_origY[i] = (int16_t) (buf[i] << 2);
++  }
++  else
++  {
++    if (fread(m_origY.data(), 2, (size_t) W * H, m_orig) != (size_t) W * H) return;
++  }
++
++  // yvvyee: VTM xPredInterBlk 는 내부 임시 버퍼(CU 크기)의 stride 를 출력 stride 로 맞추므로
++  //         출력 버퍼는 PU 크기(stride = PU 폭)여야 한다. 마지막 행 SIMD 초과 쓰기용 여유 행을 둔다.
++  PelStorage predPic;
++  std::vector<int16_t> rec(REC + 2 * IW * IW + HX + 2 * IW * IW);
++  double Y[2][WS * WS];
++
++  for (CodingUnit *cu: cs.cus)
++  {
++    if (!cu->Y().valid() || !CU::isInter(*cu) || cu->geoFlag || cu->affine)
++    {
++      continue;
++    }
++    for (auto &pu: CU::traversePUs(*cu))
++    {
++      if (pu.ciipFlag) continue;
++      const bool bi = pu.refIdx[0] >= 0 && pu.refIdx[1] >= 0;
++      if (bi && cu->BcwIdx != BCW_DEFAULT) continue;
++      const WPScalingParam *wp0 = pu.refIdx[0] >= 0 ? cu->slice->getWpScaling(REF_PIC_LIST_0, pu.refIdx[0]) : nullptr;
++      const WPScalingParam *wp1 = pu.refIdx[1] >= 0 ? cu->slice->getWpScaling(REF_PIC_LIST_1, pu.refIdx[1]) : nullptr;
++      if ((wp0 && WPScalingParam::isWeighted(wp0)) || (wp1 && WPScalingParam::isWeighted(wp1))) continue;
++      bool bdof = false;
++      if (bi && cs.sps->getBDOFEnabledFlag() && !cs.picHeader->getBdofDisabledFlag())
++      {
++        bdof = PU::isBiPredFromDifferentDirEqDistPoc(pu) && pu.Y().height >= 8 && pu.Y().width >= 8
++               && pu.Y().area() >= 128 && !cu->smvdMode;
++      }
++      const int st = bi ? (bdof ? 2 : 1) : 0;
++
++      if (m_tile)
++      {
++        // yvvyee: 타일 모드 — PU 단위 표본, PU 의 타일 전부 기록 (stage4_integration.md 11.5절)
++        const unsigned hp = (unsigned) poc * 73856093u ^ (unsigned) pu.Y().x * 19349663u ^ (unsigned) pu.Y().y * 83492791u;
++        if ((hp >> 7) % (unsigned) m_rate != 0) continue;
++        predPic.destroy();
++        predPic.create(UnitArea(pic.chromaFormat, Area(0, 0, pu.lwidth(), pu.lheight() + 4)));
++        PelUnitBuf pb = predPic.getBuf(UnitArea(pic.chromaFormat, Area(0, 0, pu.lwidth(), pu.lheight())));
++        const bool keep = pu.mvRefine; pu.mvRefine = true;
++        interPred->motionCompensation(pu, pb, REF_PIC_LIST_X, true, false);
++        pu.mvRefine = keep;
++        const CPelBuf vp = predPic.getBuf(CompArea(COMPONENT_Y, pic.chromaFormat, Area(0, 0, pu.lwidth(), pu.lheight())));
++        const int PW = (int) pu.Y().width, PH = (int) pu.Y().height;
++        std::vector<int16_t> r(RECT);
++        for (int ty = 0; ty < PH; ty += TT)
++          for (int tx = 0; tx < PW; tx += TT)
++          {
++            const int tw = std::min(TT, PW - tx), th = std::min(TT, PH - ty);
++            const int bx = pu.Y().x + tx, by = pu.Y().y + ty;
++            const MotionInfo &mi = cs.getMotionInfo(Position(bx, by));
++            int nh = 0, lists[2] = { -1, -1 };
++            for (int l = 0; l < 2; l++) if (mi.interDir & (1 << l)) lists[nh++] = l;
++            if (nh != (bi ? 2 : 1)) continue;
++            std::fill(r.begin(), r.end(), 0);
++            int k = 0;
++            r[k++] = st; r[k++] = cu->slice->getSliceQp(); r[k++] = poc; r[k++] = pu.Y().x; r[k++] = pu.Y().y; r[k++] = PW; r[k++] = PH;
++            r[k++] = tx; r[k++] = ty; r[k++] = tw; r[k++] = th;
++            for (int hh = 0; hh < 2; hh++) { if (hh < nh) { const Mv &mv = mi.mv[lists[hh]]; r[k++] = mv.getHor() & 15; r[k++] = mv.getVer() & 15; } else { r[k++] = -1; r[k++] = -1; } }
++            for (int hh = 0; hh < 2; hh++) { if (hh < nh) { const Mv &mv = mi.mv[lists[hh]]; r[k++] = (int16_t) ((((bx + (mv.getHor() >> 4)) & 7) << 3) | ((by + (mv.getVer() >> 4)) & 7)); } else r[k++] = 0; }
++            r[k++] = (int16_t) cu->imv; r[k++] = pu.mergeFlag ? 1 : 0;
++            for (int hh = 0; hh < 2; hh++) r[k++] = (hh < nh) ? (int16_t) (cu->slice->getRefPic(RefPicList(lists[hh]), mi.refIdx[lists[hh]])->getPOC() - poc) : 0;
++            r[k++] = nh;
++            k = 32;
++            // 가설별 정수 창 (tw+16)x(th+16), 32x32 고정 길이 (stride 32)
++            for (int hh = 0; hh < 2; hh++)
++            {
++              if (hh < nh)
++              {
++                const int l = lists[hh]; const Picture *rp = cu->slice->getRefPic(RefPicList(l), mi.refIdx[l]); const CPelBuf rb = rp->getRecoBuf().get(COMPONENT_Y);
++                const int ix0 = bx + (mi.mv[l].getHor() >> 4) - 8, iy0 = by + (mi.mv[l].getVer() >> 4) - 8;
++                for (int y = 0; y < th + 16; y++)
++                  for (int x = 0; x < tw + 16; x++)
++                    r[k + y * TW + x] = rb.at(std::min(std::max(ix0 + x, 0), W - 1), std::min(std::max(iy0 + y, 0), H - 1));
++              }
++              k += TW * TW;
++            }
++            // 가설별 지도 창
++            for (int hh = 0; hh < 2; hh++)
++            {
++              if (hh < nh)
++              {
++                const int l = lists[hh]; const Picture *rp = cu->slice->getRefPic(RefPicList(l), mi.refIdx[l]);
++                auto it = m_maps.find(rp->getPOC()); const PicMap *pm = (it == m_maps.end()) ? nullptr : &it->second;
++                const int ix0 = bx + (mi.mv[l].getHor() >> 4) - 8, iy0 = by + (mi.mv[l].getVer() >> 4) - 8;
++                for (int y = 0; y < th + 16; y++)
++                  for (int x = 0; x < tw + 16; x++)
++                  {
++                    if (!pm) continue;
++                    const int cx = std::min(std::max(ix0 + x, 0), W - 1), cy = std::min(std::max(iy0 + y, 0), H - 1);
++                    const uint16_t u = pm->u[(size_t) (cy >> 2) * pm->w4 + (cx >> 2)];
++                    uint16_t v = (uint16_t) (u & 0x7FC0);
++                    if ((cx & 3) == 0) v |= (uint16_t) (u & 0x000D);
++                    if ((cy & 3) == 0) v |= (uint16_t) (u & 0x0032);
++                    r[k + y * TW + x] = (int16_t) v;
++                  }
++              }
++              k += TW * TW;
++            }
++            // 원본 타일, VTM 예측 타일 (16x16 고정, stride 16)
++            for (int y = 0; y < th; y++) for (int x = 0; x < tw; x++) r[k + y * TT + x] = m_origY[(size_t) (by + y) * W + bx + x];
++            k += TT * TT;
++            for (int y = 0; y < th; y++) for (int x = 0; x < tw; x++) r[k + y * TT + x] = vp.at(tx + x, ty + y);
++            k += TT * TT;
++            fwrite(r.data(), sizeof(int16_t), RECT, m_fp);
++            m_nRec++;
++          }
++        continue;
++      }
++
++      bool predDone = false;
++      CPelBuf vtmPred;
++      for (int by = pu.Y().y; by < pu.Y().y + (int) pu.Y().height; by += 4)
++      {
++        for (int bx = pu.Y().x; bx < pu.Y().x + (int) pu.Y().width; bx += 4)
++        {
++          const unsigned h = (unsigned) poc * 73856093u ^ (unsigned) bx * 19349663u ^ (unsigned) by * 83492791u;
++          if ((h >> 7) % (unsigned) m_rate != 0)
++          {
++            continue;
++          }
++          if (!predDone)
++          {
++            predPic.destroy();
++            predPic.create(UnitArea(pic.chromaFormat, Area(0, 0, pu.lwidth(), pu.lheight() + 4)));  // PelStorage 는 원점 기준
++            PelUnitBuf pb = predPic.getBuf(UnitArea(pic.chromaFormat, Area(0, 0, pu.lwidth(), pu.lheight())));
++            const bool keep = pu.mvRefine;
++            pu.mvRefine = true;
++            interPred->motionCompensation(pu, pb, REF_PIC_LIST_X, true, false);
++            pu.mvRefine = keep;
++            vtmPred  = predPic.getBuf(CompArea(COMPONENT_Y, pic.chromaFormat, Area(0, 0, pu.lwidth(), pu.lheight())));
++            predDone = true;
++          }
++          const MotionInfo &mi = cs.getMotionInfo(Position(bx, by));
++          int nh = 0, fr[2][2] = { { -1, -1 }, { -1, -1 } };
++          for (int l = 0; l < 2; l++)
++          {
++            if (!(mi.interDir & (1 << l))) continue;
++            const Picture *rp = cu->slice->getRefPic(RefPicList(l), mi.refIdx[l]);
++            dctifWin(rp->getRecoBuf().get(COMPONENT_Y), W, H, bx, by, mi.mv[l], mi.useAltHpelIf, Y[nh]);
++            fr[nh][0] = mi.mv[l].getHor() & 15;
++            fr[nh][1] = mi.mv[l].getVer() & 15;
++            nh++;
++          }
++          if (nh != (bi ? 2 : 1)) continue;
++          const int nh0 = (mi.interDir & 1) ? 0 : 1;  // 가설 0 의 참조 목록
++          int k = 0;
++          rec[k++] = st; rec[k++] = cu->slice->getSliceQp(); rec[k++] = poc; rec[k++] = bx; rec[k++] = by;
++          rec[k++] = fr[0][0]; rec[k++] = fr[0][1]; rec[k++] = fr[1][0]; rec[k++] = fr[1][1];
++          // yvvyee: 가설 0 참조 블록 좌상단의 8x8 격자 오프셋 (x&7)<<3 | (y&7)
++          rec[k++] = (int16_t) ((((bx + (mi.mv[nh0].getHor() >> 4)) & 7) << 3) | ((by + (mi.mv[nh0].getVer() >> 4)) & 7));
++          for (int h2 = 0; h2 < 2; h2++)
++            for (int i = 0; i < WS * WS; i++) rec[k++] = (h2 < nh) ? q4(Y[h2][i]) : 0;
++          for (int y = 0; y < 4; y++)
++            for (int x = 0; x < 4; x++) rec[k++] = m_origY[(size_t) (by + y) * W + bx + x];
++          for (int y = 0; y < 4; y++)
++            for (int x = 0; x < 4; x++) rec[k++] = vtmPred.at(bx - pu.Y().x + x, by - pu.Y().y + y);
++          if (m_intWin)
++          {
++            // yvvyee: 가설별 참조 정수 화소 창 20x20, 좌상단 (정수 MV 위치 - 8). 단방향은 두 번째 창을 0 으로 채운다
++            int hcount = 0;
++            for (int l = 0; l < 2; l++)
++            {
++              if (!(mi.interDir & (1 << l))) continue;
++              const Picture *rp = cu->slice->getRefPic(RefPicList(l), mi.refIdx[l]);
++              const CPelBuf  rb = rp->getRecoBuf().get(COMPONENT_Y);
++              const int ix0 = bx + (mi.mv[l].getHor() >> 4) - 8, iy0 = by + (mi.mv[l].getVer() >> 4) - 8;
++              for (int y = 0; y < IW; y++)
++                for (int x = 0; x < IW; x++)
++                  rec[k++] = rb.at(std::min(std::max(ix0 + x, 0), W - 1), std::min(std::max(iy0 + y, 0), H - 1));
++              hcount++;
++            }
++            for (; hcount < 2; hcount++)
++              for (int i = 0; i < IW * IW; i++) rec[k++] = 0;
++          }
++          if (m_codeMap)
++          {
++            // yvvyee: 확장 머리부
++            int lists[2] = { -1, -1 }, nl = 0;
++            for (int l = 0; l < 2; l++)
++              if (mi.interDir & (1 << l)) lists[nl++] = l;
++            const int l1 = nl > 1 ? lists[1] : -1;
++            rec[k++] = (int16_t) cu->imv;
++            rec[k++] = (int16_t) (pu.mergeFlag ? 1 : 0);
++            rec[k++] = l1 < 0 ? 0 : (int16_t) ((((bx + (mi.mv[l1].getHor() >> 4)) & 7) << 3) | ((by + (mi.mv[l1].getVer() >> 4)) & 7));
++            for (int hh = 0; hh < 2; hh++)
++              rec[k++] = (hh < nl) ? (int16_t) (cu->slice->getRefPic(RefPicList(lists[hh]), mi.refIdx[lists[hh]])->getPOC() - poc) : 0;
++            rec[k++] = (int16_t) (((pu.lwidth() >> 2) << 8) | (pu.lheight() >> 2));   // 4화소 단위 (128<<8 은 int16 범위 초과)
++            // yvvyee: 가설별 참조 부호화 구조 지도 20x20 (창과 같은 좌표, 화면 밖은 가장자리 복제)
++            for (int hh = 0; hh < 2; hh++)
++            {
++              if (hh >= nl)
++              {
++                for (int i = 0; i < IW * IW; i++) rec[k++] = 0;
++                continue;
++              }
++              const int l = lists[hh];
++              const Picture *rp = cu->slice->getRefPic(RefPicList(l), mi.refIdx[l]);
++              auto it = m_maps.find(rp->getPOC());
++              const PicMap *pm = (it == m_maps.end()) ? nullptr : &it->second;
++              const int ix0 = bx + (mi.mv[l].getHor() >> 4) - 8, iy0 = by + (mi.mv[l].getVer() >> 4) - 8;
++              for (int y = 0; y < IW; y++)
++                for (int x = 0; x < IW; x++)
++                {
++                  if (!pm) { rec[k++] = 0; continue; }
++                  const int cx = std::min(std::max(ix0 + x, 0), W - 1), cy = std::min(std::max(iy0 + y, 0), H - 1);
++                  const uint16_t u = pm->u[(size_t) (cy >> 2) * pm->w4 + (cx >> 2)];
++                  uint16_t v = (uint16_t) (u & 0x7FC0);                       // cbf, 인트라, QP, 유효
++                  if ((cx & 3) == 0) v |= (uint16_t) (u & 0x000D);            // 좌측 경계 플래그와 bS 는 단위 첫 열에서만
++                  if ((cy & 3) == 0) v |= (uint16_t) (u & 0x0032);            // 상단 경계 플래그와 bS 는 단위 첫 행에서만
++                  rec[k++] = (int16_t) v;
++                }
++            }
++          }
++          fwrite(rec.data(), sizeof(int16_t), k, m_fp);
++          m_nRec++;
++        }
++      }
++    }
++  }
++  predPic.destroy();
++}
+diff --color -ruN a/source/Lib/DecoderLib/DecPatchDump.h b/source/Lib/DecoderLib/DecPatchDump.h
+--- a/source/Lib/DecoderLib/DecPatchDump.h	1970-01-01 09:00:00.000000000 +0900
++++ b/source/Lib/DecoderLib/DecPatchDump.h	2026-10-21 20:19:00.000000000 +0900
+@@ -0,0 +1,54 @@
++/* yvvyee: 비선형 오라클 측정용 4x4 블록 패치 덤프 (stage 2b, 측정 전용) */
++#pragma once
++
++#include "CommonLib/Picture.h"
++#include <cstdio>
++#include <cstdint>
++#include <map>
++#include <string>
++#include <vector>
++
++class InterPrediction;
++
++class DecPatchDump
++{
++public:
++  static DecPatchDump &get();
++  bool enabled() const { return m_fp != nullptr; }
++  void processPicture(Picture &pic, InterPrediction *interPred);
++
++  static const int RW  = 4;                 // window radius
++  static const int WS  = 4 + 2 * RW;        // 12
++  static const int REC = 10 + 2 * WS * WS + 16 + 16;  // int16 per record
++  static const int IW  = 20;                             // 정수 참조 창 (VTM_DUMP_INTWIN)
++  static const int HX  = 6;
++  // yvvyee: 타일 레코드 (VTM_DUMP_TILE): 머리부 32 + 가설별 32x32 창 2 + 가설별 32x32 지도 2 + 원본 16x16 + VTM 예측 16x16 (stage4 11.5절)
++  static const int TW = 32, TT = 16, RECT = 32 + 2 * TW * TW + 2 * TW * TW + 2 * TT * TT;                              // 확장 머리부 (VTM_DUMP_CODEMAP): imv, merge, go1, dPoc0, dPoc1, ((w/4)<<8|(h/4))
++
++  // yvvyee: 참조 화면 부호화 구조 지도 (4x4 단위, 15비트)
++  //   [0] TU 좌측 경계  [1] TU 상단 경계  [2-3] 좌측 경계 bS  [4-5] 상단 경계 bS
++  //   [6] 휘도 cbf      [7] 인트라        [8-13] CU QP(0..63) [14] 유효
++  struct PicMap
++  {
++    int w4 = 0, h4 = 0;
++    std::vector<uint16_t> u;
++  };
++  void noteBS(int poc, int edgeDir, int x, int y, int bs);   // LoopFilter 훅 (복호 중 bS 수집)
++
++private:
++  DecPatchDump();
++  ~DecPatchDump();
++  void buildMap(Picture &pic);
++  FILE       *m_fp   = nullptr;
++  FILE       *m_orig = nullptr;
++  int         m_inBd = 8;
++  int         m_rate = 16;
++  bool        m_intWin = false;
++  bool        m_codeMap = false;
++  bool        m_tile = false;
++  long long   m_nRec = 0;
++  std::vector<int16_t> m_origY;
++  std::map<int, PicMap> m_maps;                          // POC -> 지도
++  std::map<int, std::vector<uint32_t>> m_bs[2];          // POC -> (y4<<13 | x4<<2 | bS) 목록 (EDGE_VER, EDGE_HOR)
++  std::map<int, long long> m_hookCalls;                  // 진단용 훅 호출 수
++};
+diff --color -ruN a/source/Lib/EncoderLib/EncGOP.cpp b/source/Lib/EncoderLib/EncGOP.cpp
+--- a/source/Lib/EncoderLib/EncGOP.cpp	2020-12-01 02:50:22.000000000 +0900
++++ b/source/Lib/EncoderLib/EncGOP.cpp	2026-10-15 14:30:36.000000000 +0900
+@@ -41,6 +41,7 @@
+ 
+ #include "EncLib.h"
+ #include "EncGOP.h"
++#include "InterpOracle.h"
+ #include "Analyze.h"
+ #include "libmd5/MD5.h"
+ #include "CommonLib/SEI.h"
+@@ -4086,6 +4087,11 @@
+   const int64_t dEncTime, const InputColourSpaceConversion snr_conversion, 
+   const bool printFrameMSE, const bool printMSSSIM, double* PSNR_Y, bool isEncodeLtRef)
+ {
++  // yvvyee: stage 2 오라클 통계 (VTM_ORACLE_OUT 설정 시)
++  if (InterpOracle::get().enabled())
++  {
++    InterpOracle::get().processPicture(*pcPic, m_pcEncLib->getInterSearch());
++  }
+   xCalculateAddPSNR(pcPic, pcPic->getRecoBuf(), accessUnit, (double)dEncTime, snr_conversion, 
+     printFrameMSE, printMSSSIM, PSNR_Y, isEncodeLtRef);
+ 
+diff --color -ruN a/source/Lib/EncoderLib/InterpOracle.cpp b/source/Lib/EncoderLib/InterpOracle.cpp
+--- a/source/Lib/EncoderLib/InterpOracle.cpp	1970-01-01 09:00:00.000000000 +0900
++++ b/source/Lib/EncoderLib/InterpOracle.cpp	2026-10-15 20:56:38.000000000 +0900
+@@ -0,0 +1,580 @@
++/* yvvyee: DCTIF 대비 최소제곱 오라클 보간 필터 통계 (stage 2 gate, 측정 전용)
++ *
++ * 부호화가 끝난 픽처마다 원본(true original), 복원 참조, 최종 움직임 장(DMVR 정제 반영)으로
++ * DCTIF 출력 뒤에 붙는 5x5 선형 후필터의 정규방정식을 필터 집합별로 누적한다.
++ *   common : 모든 화소 공통 (A: 전 층 공유, B: 층별)
++ *   phase  : 가설마다 자기 1/4 위상 클래스의 필터 (C)
++ *   pair   : 양방향 위상 쌍 클래스별 결합 필터 (D)
++ * 검증은 CTU(128) 체커보드 2겹 교차검증. 환경변수 VTM_ORACLE_OUT 이 있을 때만 동작한다.
++ */
++#include "InterpOracle.h"
++#include "CommonLib/InterPrediction.h"
++#include "CommonLib/UnitTools.h"
++#include "CommonLib/CodingStructure.h"
++#include "CommonLib/Slice.h"
++#include <cstdio>
++#include <cstdlib>
++#include <cmath>
++#include <cstring>
++
++static const int LUMA_C[16][8] = {
++  { 0, 0, 0, 64, 0, 0, 0, 0 },         { 0, 1, -3, 63, 4, -2, 1, 0 },     { -1, 2, -5, 62, 8, -3, 1, 0 },
++  { -1, 3, -8, 60, 13, -4, 1, 0 },     { -1, 4, -10, 58, 17, -5, 1, 0 },  { -1, 4, -11, 52, 26, -8, 3, -1 },
++  { -1, 3, -9, 47, 31, -10, 4, -1 },   { -1, 4, -11, 45, 34, -10, 4, -1 }, { -1, 4, -11, 40, 40, -11, 4, -1 },
++  { -1, 4, -10, 34, 45, -11, 4, -1 },  { -1, 4, -10, 31, 47, -9, 3, -1 }, { -1, 3, -8, 26, 52, -11, 4, -1 },
++  { 0, 1, -5, 17, 58, -10, 4, -1 },    { 0, 1, -4, 13, 60, -8, 3, -1 },   { 0, 1, -3, 8, 62, -5, 2, -1 },
++  { 0, 1, -2, 4, 63, -3, 1, 0 } };
++static const int ALT_HPEL[8] = { 0, 3, 9, 20, 20, 9, 3, 0 };
++
++InterpOracle &InterpOracle::get()
++{
++  static InterpOracle inst;
++  return inst;
++}
++
++InterpOracle::InterpOracle()
++{
++  const char *p = getenv("VTM_ORACLE_OUT");
++  if (p && *p)
++  {
++    m_enabled = true;
++    m_out     = p;
++  }
++  // 환경변수는 생성 시점에 읽어 둔다 (종료 시점 getenv 값이 보장되지 않음)
++  if (const char *e = getenv("VTM_ORACLE_LAM")) m_lamRel = atof(e);
++  if (const char *e = getenv("VTM_ORACLE_MINPER")) m_minPer = atof(e);
++  if (const char *e = getenv("VTM_ORACLE_FOLDSHIFT")) m_foldShift = atoi(e);
++  for (int f = 0; f < 2; f++)
++  {
++    for (int s = 0; s < NS; s++)
++    {
++      m_common[f][s].init(T);
++      m_phase[f][s].init(NPH * T);
++      if (s == 0)
++      {
++        m_pair[f][s].resize(NPH);
++        for (auto &l: m_pair[f][s]) l.init(T);
++      }
++      else
++      {
++        m_pair[f][s].resize(NPH * NPH);
++        for (auto &l: m_pair[f][s]) l.init(2 * T);
++      }
++    }
++  }
++}
++
++InterpOracle::~InterpOracle()
++{
++  if (m_enabled && m_numPics > 0)
++  {
++    dump(m_out + ".bin");
++    finalize();
++  }
++}
++
++template<class F> static void forAll(F f, InterpOracle::LS (&c)[2][3], InterpOracle::LS (&p)[2][3], std::vector<InterpOracle::LS> (&q)[2][3])
++{
++  for (int a = 0; a < 2; a++)
++    for (int s = 0; s < 3; s++)
++    {
++      f(c[a][s]); f(p[a][s]);
++      for (auto &l: q[a][s]) f(l);
++    }
++}
++
++void InterpOracle::dump(const std::string &path) const
++{
++  FILE *fp = fopen(path.c_str(), "wb");
++  if (!fp) return;
++  InterpOracle *me = const_cast<InterpOracle *>(this);
++  fwrite(&m_numPics, sizeof(int), 1, fp);
++  forAll([&](LS &l) { fwrite(l.A.data(), sizeof(double), l.A.size(), fp); fwrite(l.b.data(), sizeof(double), l.b.size(), fp); fwrite(&l.tt, sizeof(double), 1, fp); fwrite(&l.n, sizeof(double), 1, fp); },
++         me->m_common, me->m_phase, me->m_pair);
++  fwrite(m_slotN, sizeof(m_slotN), 1, fp);
++  fwrite(m_sseVtm, sizeof(m_sseVtm), 1, fp); fwrite(m_sseOwn, sizeof(m_sseOwn), 1, fp); fwrite(m_cnt, sizeof(m_cnt), 1, fp);
++  fwrite(m_excl, sizeof(m_excl), 1, fp); fwrite(m_pairHist, sizeof(m_pairHist), 1, fp); fwrite(m_dphHist, sizeof(m_dphHist), 1, fp);
++  fclose(fp);
++}
++
++bool InterpOracle::load(const std::string &path)
++{
++  FILE *fp = fopen(path.c_str(), "rb");
++  if (!fp) return false;
++  InterpOracle tmp;  // 같은 형상의 빈 누적기
++  int np = 0;
++  bool ok = fread(&np, sizeof(int), 1, fp) == 1;
++  forAll([&](LS &l) { ok = ok && fread(l.A.data(), sizeof(double), l.A.size(), fp) == l.A.size() && fread(l.b.data(), sizeof(double), l.b.size(), fp) == l.b.size()
++                              && fread(&l.tt, sizeof(double), 1, fp) == 1 && fread(&l.n, sizeof(double), 1, fp) == 1; },
++         tmp.m_common, tmp.m_phase, tmp.m_pair);
++  ok = ok && fread(tmp.m_slotN, sizeof(m_slotN), 1, fp) == 1 && fread(tmp.m_sseVtm, sizeof(m_sseVtm), 1, fp) == 1 && fread(tmp.m_sseOwn, sizeof(m_sseOwn), 1, fp) == 1
++       && fread(tmp.m_cnt, sizeof(m_cnt), 1, fp) == 1 && fread(tmp.m_excl, sizeof(m_excl), 1, fp) == 1 && fread(tmp.m_pairHist, sizeof(m_pairHist), 1, fp) == 1
++       && fread(tmp.m_dphHist, sizeof(m_dphHist), 1, fp) == 1;
++  fclose(fp);
++  tmp.m_enabled = false;
++  if (!ok) return false;
++  m_numPics += np;
++  for (int a = 0; a < 2; a++)
++    for (int s = 0; s < NS; s++)
++    {
++      m_common[a][s].merge(tmp.m_common[a][s]); m_phase[a][s].merge(tmp.m_phase[a][s]);
++      for (size_t q = 0; q < m_pair[a][s].size(); q++) m_pair[a][s][q].merge(tmp.m_pair[a][s][q]);
++      for (int q = 0; q < NPH; q++) m_slotN[a][s][q] += tmp.m_slotN[a][s][q];
++    }
++  for (int s = 0; s < NS; s++)
++  {
++    m_sseVtm[s] += tmp.m_sseVtm[s]; m_sseOwn[s] += tmp.m_sseOwn[s]; m_cnt[s] += tmp.m_cnt[s];
++    for (int q = 0; q < 256; q++) m_pairHist[s][q] += tmp.m_pairHist[s][q];
++    for (int d = 0; d < 2; d++) for (int q = 0; q < 16; q++) m_dphHist[s][d][q] += tmp.m_dphHist[s][d][q];
++  }
++  for (int i = 0; i < 8; i++) m_excl[i] += tmp.m_excl[i];
++  return true;
++}
++
++int InterpOracle::evalFiles(int argc, char **argv)
++{
++  m_out = getenv("VTM_ORACLE_EVAL");
++  for (int i = 1; i < argc; i++)
++  {
++    if (!load(argv[i])) { fprintf(stderr, "load fail %s\n", argv[i]); return 1; }
++  }
++  m_enabled = true;
++  finalize();
++  m_enabled = false;
++  return 0;
++}
++
++void InterpOracle::LS::add(const double *x, const int *idx, int nnz, double t)
++{
++  for (int i = 0; i < nnz; i++)
++  {
++    const double xi = x[i];
++    double *row = &A[idx[i] * dim];
++    for (int j = 0; j < nnz; j++)
++    {
++      row[idx[j]] += xi * x[j];
++    }
++    b[idx[i]] += xi * t;
++  }
++  tt += t * t;
++  n += 1;
++}
++
++void InterpOracle::LS::merge(const LS &o)
++{
++  for (size_t i = 0; i < A.size(); i++) A[i] += o.A[i];
++  for (size_t i = 0; i < b.size(); i++) b[i] += o.b[i];
++  tt += o.tt;
++  n += o.n;
++}
++
++// DCTIF (double) 출력: 4x4 블록 + 반경 R 테두리, out[(4+2R)^2]
++static void dctifBlock(const CPelBuf &ref, int W, int H, int x0, int y0, const Mv &mv, bool alt, double *out)
++{
++  const int S  = 4 + 2 * InterpOracle::R;
++  const int ix = x0 + (mv.getHor() >> 4), fx = mv.getHor() & 15;
++  const int iy = y0 + (mv.getVer() >> 4), fy = mv.getVer() & 15;
++  const int *cx = (alt && fx == 8) ? ALT_HPEL : LUMA_C[fx];
++  const int *cy = (alt && fy == 8) ? ALT_HPEL : LUMA_C[fy];
++  double tmp[(4 + 2 * InterpOracle::R + 7)][4 + 2 * InterpOracle::R];
++  for (int r = 0; r < S + 7; r++)
++  {
++    const int yy = std::min(std::max(iy - InterpOracle::R + r - 3, 0), H - 1);
++    for (int c = 0; c < S; c++)
++    {
++      double acc = 0;
++      for (int k = 0; k < 8; k++)
++      {
++        const int xx = std::min(std::max(ix - InterpOracle::R + c + k - 3, 0), W - 1);
++        acc += cx[k] * (double) ref.at(xx, yy);
++      }
++      tmp[r][c] = acc / 64.0;
++    }
++  }
++  for (int r = 0; r < S; r++)
++  {
++    for (int c = 0; c < S; c++)
++    {
++      double acc = 0;
++      for (int k = 0; k < 8; k++)
++      {
++        acc += cy[k] * tmp[r + k][c];
++      }
++      out[r * S + c] = acc / 64.0;
++    }
++  }
++}
++
++static inline int phaseClass(const Mv &mv)
++{
++  return ((mv.getHor() & 15) >> 2) * 4 + ((mv.getVer() & 15) >> 2);
++}
++
++void InterpOracle::processPicture(Picture &pic, InterPrediction *interPred)
++{
++  if (!m_enabled)
++  {
++    return;
++  }
++  CodingStructure &cs = *pic.cs;
++  const Slice *pslice = cs.slice;
++  if (pslice->isIntra())
++  {
++    return;
++  }
++  m_numPics++;
++  const CPelBuf orig = pic.getTrueOrigBuf().get(COMPONENT_Y);
++  const int     W    = orig.width, H = orig.height;
++  const int     S    = 4 + 2 * R;
++
++  // yvvyee: VTM xPredInterBlk 는 내부 임시 버퍼(CU 크기)의 stride 를 출력 stride 로 맞추므로
++  //         출력 버퍼는 PU 크기(stride = PU 폭)여야 한다. 마지막 행 SIMD 초과 쓰기용 여유 행을 둔다.
++  PelStorage predPic;
++
++  std::vector<double> xs(2 * T);
++  std::vector<int>    ix(2 * T);
++  double              Y[2][(4 + 2 * R) * (4 + 2 * R)];
++
++  for (CodingUnit *cu: cs.cus)
++  {
++    if (!cu->Y().valid())
++    {
++      continue;
++    }
++    if (!CU::isInter(*cu))
++    {
++      m_excl[0] += cu->Y().area();
++      continue;
++    }
++    for (auto &pu: CU::traversePUs(*cu))
++    {
++      const double area = pu.Y().area();
++      if (pu.ciipFlag) { m_excl[1] += area; continue; }
++      if (cu->geoFlag) { m_excl[2] += area; continue; }
++      if (cu->affine)  { m_excl[3] += area; continue; }
++      const bool bi = pu.refIdx[0] >= 0 && pu.refIdx[1] >= 0;
++      if (bi && cu->BcwIdx != BCW_DEFAULT) { m_excl[4] += area; continue; }
++      const WPScalingParam *wp0 = pu.refIdx[0] >= 0 ? cu->slice->getWpScaling(REF_PIC_LIST_0, pu.refIdx[0]) : nullptr;
++      const WPScalingParam *wp1 = pu.refIdx[1] >= 0 ? cu->slice->getWpScaling(REF_PIC_LIST_1, pu.refIdx[1]) : nullptr;
++      if ((wp0 && WPScalingParam::isWeighted(wp0)) || (wp1 && WPScalingParam::isWeighted(wp1))) { m_excl[5] += area; continue; }
++
++      bool bdof = false;
++      if (bi && cs.sps->getBDOFEnabledFlag() && !cs.picHeader->getBdofDisabledFlag())
++      {
++        bdof = PU::isBiPredFromDifferentDirEqDistPoc(pu) && pu.Y().height >= 8 && pu.Y().width >= 8
++               && pu.Y().area() >= 128 && !cu->smvdMode;
++      }
++      const bool dmvr = bi && pu.mergeFlag && PU::checkDMVRCondition(pu);
++      if (dmvr) m_excl[6] += area;
++      const int st = bi ? (bdof ? 2 : 1) : 0;
++
++      // VTM 실제 예측 (DMVR, BDOF 포함)
++      predPic.destroy();
++      predPic.create(UnitArea(pic.chromaFormat, Area(0, 0, pu.lwidth(), pu.lheight() + 4)));  // PelStorage 는 원점 기준
++      PelUnitBuf pb = predPic.getBuf(UnitArea(pic.chromaFormat, Area(0, 0, pu.lwidth(), pu.lheight())));
++      const bool keepRefine = pu.mvRefine;
++      pu.mvRefine = true;
++      interPred->motionCompensation(pu, pb, REF_PIC_LIST_X, true, false);
++      pu.mvRefine = keepRefine;
++      const CPelBuf vtmPred = predPic.getBuf(CompArea(COMPONENT_Y, pic.chromaFormat, Area(0, 0, pu.lwidth(), pu.lheight())));
++
++      for (int by = pu.Y().y; by < pu.Y().y + (int) pu.Y().height; by += 4)
++      {
++        for (int bx = pu.Y().x; bx < pu.Y().x + (int) pu.Y().width; bx += 4)
++        {
++          const MotionInfo &mi = cs.getMotionInfo(Position(bx, by));
++          int nh = 0, ph[2] = { 0, 0 }, fr[2][2] = { { 0, 0 }, { 0, 0 } };
++          for (int l = 0; l < 2; l++)
++          {
++            if (!(mi.interDir & (1 << l)))
++            {
++              continue;
++            }
++            const Picture *rp = cu->slice->getRefPic(RefPicList(l), mi.refIdx[l]);
++            dctifBlock(rp->getRecoBuf().get(COMPONENT_Y), W, H, bx, by, mi.mv[l], mi.useAltHpelIf, Y[nh]);
++            ph[nh]    = phaseClass(mi.mv[l]);
++            fr[nh][0] = mi.mv[l].getHor() & 15;
++            fr[nh][1] = mi.mv[l].getVer() & 15;
++            if (mi.useAltHpelIf) m_excl[7] += 16;
++            nh++;
++          }
++          if (nh != (bi ? 2 : 1))
++          {
++            continue;
++          }
++          const int fold = (((bx >> m_foldShift) + (by >> m_foldShift)) & 1);
++          if (bi)
++          {
++            m_pairHist[st][ph[0] * NPH + ph[1]] += 16;
++            m_dphHist[st][0][(fr[0][0] - fr[1][0]) & 15] += 16;
++            m_dphHist[st][1][(fr[0][1] - fr[1][1]) & 15] += 16;
++          }
++          else
++          {
++            m_pairHist[st][ph[0]] += 16;
++          }
++          for (int py = 0; py < 4; py++)
++          {
++            for (int px = 0; px < 4; px++)
++            {
++              const double t = orig.at(bx + px, by + py);
++              double       p[2][T];
++              int          k = 0;
++              for (int dy = -R; dy <= R; dy++)
++              {
++                for (int dx = -R; dx <= R; dx++, k++)
++                {
++                  for (int h = 0; h < nh; h++)
++                  {
++                    p[h][k] = Y[h][(py + R + dy) * S + (px + R + dx)];
++                  }
++                }
++              }
++              const int    cidx = R * (2 * R + 1) + R;
++              const double own  = bi ? 0.5 * (p[0][cidx] + p[1][cidx]) : p[0][cidx];
++              const double vtm  = vtmPred.at(bx - pu.Y().x + px, by - pu.Y().y + py);
++              m_sseOwn[st] += (t - own) * (t - own);
++              m_sseVtm[st] += (t - vtm) * (t - vtm);
++              m_cnt[st] += 1;
++
++              // common (A, B)
++              for (k = 0; k < T; k++)
++              {
++                xs[k] = bi ? 0.5 * (p[0][k] + p[1][k]) : p[0][k];
++                ix[k] = k;
++              }
++              m_common[fold][st].add(xs.data(), ix.data(), T, t);
++
++              // phase (C)
++              if (!bi)
++              {
++                for (k = 0; k < T; k++) { xs[k] = p[0][k]; ix[k] = ph[0] * T + k; }
++                m_phase[fold][st].add(xs.data(), ix.data(), T, t);
++                m_slotN[fold][st][ph[0]] += 1;
++                for (k = 0; k < T; k++) { ix[k] = k; }
++                m_pair[fold][st][ph[0]].add(xs.data(), ix.data(), T, t);
++              }
++              else
++              {
++                int nnz = 0;
++                if (ph[0] == ph[1])
++                {
++                  for (k = 0; k < T; k++) { xs[k] = 0.5 * (p[0][k] + p[1][k]); ix[k] = ph[0] * T + k; }
++                  nnz = T;
++                }
++                else
++                {
++                  for (k = 0; k < T; k++)
++                  {
++                    xs[k] = 0.5 * p[0][k]; ix[k] = ph[0] * T + k;
++                    xs[T + k] = 0.5 * p[1][k]; ix[T + k] = ph[1] * T + k;
++                  }
++                  nnz = 2 * T;
++                }
++                m_phase[fold][st].add(xs.data(), ix.data(), nnz, t);
++                m_slotN[fold][st][ph[0]] += 1;
++                if (ph[1] != ph[0]) m_slotN[fold][st][ph[1]] += 1;
++                // pair (D)
++                for (k = 0; k < T; k++)
++                {
++                  xs[k] = 0.5 * p[0][k]; ix[k] = k;
++                  xs[T + k] = 0.5 * p[1][k]; ix[T + k] = T + k;
++                }
++                m_pair[fold][st][ph[0] * NPH + ph[1]].add(xs.data(), ix.data(), 2 * T, t);
++              }
++            }
++          }
++        }
++      }
++    }
++  }
++  predPic.destroy();
++}
++
++// ---------------------------------------------------------------- 풀이와 평가
++static std::vector<double> deltaFilter(int d);
++
++// (A + lam I) g = b + lam g0, g0 = DCTIF(델타) : 표본이 없는 슬롯은 DCTIF 로 남는다
++static bool solveRidge(const InterpOracle::LS &l, double lamRel, std::vector<double> &g, const std::vector<bool> *pin = nullptr)
++{
++  const std::vector<double> g0 = deltaFilter(l.dim);
++  const int d = l.dim;
++  double    tr = 0;
++  for (int i = 0; i < d; i++) tr += l.A[i * d + i];
++  if (l.n <= 0 || tr <= 0) return false;
++  const double lam = lamRel * tr / d;
++  std::vector<double> L(l.A);
++  std::vector<double> lamv(d, lam);
++  if (pin)
++  {
++    // 표본 부족 슬롯은 DCTIF(델타)에 고정
++    for (int i = 0; i < d; i++) if ((*pin)[i / InterpOracle::T]) lamv[i] = 1e6 * (tr / d + 1.0);
++  }
++  for (int i = 0; i < d; i++) L[i * d + i] += lamv[i];
++  // Cholesky (lower)
++  for (int j = 0; j < d; j++)
++  {
++    double s = L[j * d + j];
++    for (int k = 0; k < j; k++) s -= L[j * d + k] * L[j * d + k];
++    if (s <= 0) return false;
++    L[j * d + j] = std::sqrt(s);
++    for (int i = j + 1; i < d; i++)
++    {
++      double v = L[i * d + j];
++      for (int k = 0; k < j; k++) v -= L[i * d + k] * L[j * d + k];
++      L[i * d + j] = v / L[j * d + j];
++    }
++  }
++  std::vector<double> y(d);
++  for (int i = 0; i < d; i++)
++  {
++    double v = l.b[i] + lamv[i] * g0[i];
++    for (int k = 0; k < i; k++) v -= L[i * d + k] * y[k];
++    y[i] = v / L[i * d + i];
++  }
++  g.assign(d, 0);
++  for (int i = d - 1; i >= 0; i--)
++  {
++    double v = y[i];
++    for (int k = i + 1; k < d; k++) v -= L[k * d + i] * g[k];
++    g[i] = v / L[i * d + i];
++  }
++  return true;
++}
++
++static double sseOf(const InterpOracle::LS &l, const std::vector<double> &g)
++{
++  const int d = l.dim;
++  double    s = l.tt;
++  for (int i = 0; i < d; i++)
++  {
++    s -= 2 * g[i] * l.b[i];
++    double r = 0;
++    for (int j = 0; j < d; j++) r += l.A[i * d + j] * g[j];
++    s += g[i] * r;
++  }
++  return s;
++}
++
++static std::vector<double> deltaFilter(int d)
++{
++  // 모든 25탭 슬롯의 중앙 탭 = 1
++  std::vector<double> g(d, 0);
++  for (int o = 0; o < d; o += InterpOracle::T) g[o + InterpOracle::R * (2 * InterpOracle::R + 1) + InterpOracle::R] = 1;
++  return g;
++}
++
++void InterpOracle::finalize()
++{
++  if (!m_enabled || m_numPics == 0)
++  {
++    return;
++  }
++  FILE *fp = fopen(m_out.c_str(), "w");
++  if (!fp)
++  {
++    return;
++  }
++  const double lamRel = m_lamRel;
++  const double minPer = m_minPer;
++  const char  *sname[NS] = { "uni", "bi_noBDOF", "bi_BDOF" };
++  fprintf(fp, "# yvvyee InterpOracle  minPer=%g  pics=%d  lamRel=%g  postfilter=%dx%d  CV=checkerboard 2-fold foldShift=%d\n", minPer, m_numPics, lamRel, 2 * R + 1, 2 * R + 1, m_foldShift);
++  fprintf(fp, "# excluded luma samples: intra/ibc %.0f ciip %.0f geo %.0f affine %.0f bcw %.0f wp %.0f | info: dmvr %.0f altHpel %.0f\n",
++          m_excl[0], m_excl[1], m_excl[2], m_excl[3], m_excl[4], m_excl[5], m_excl[6], m_excl[7]);
++
++  // A: 전 층 공유 공통 필터
++  std::vector<double> gA[2];
++  for (int f = 0; f < 2; f++)
++  {
++    LS pool; pool.init(T);
++    for (int s = 0; s < NS; s++) pool.merge(m_common[f][s]);
++    if (!solveRidge(pool, lamRel, gA[f])) gA[f] = deltaFilter(T);
++  }
++  fprintf(fp, "stratum n sse_vtm sse_own sse_C0 sse_A sse_B sse_C sse_D | in-sample: sse_A sse_B sse_C sse_D\n");
++  for (int s = 0; s < NS; s++)
++  {
++    double c0 = 0, a = 0, bb = 0, c = 0, dd = 0, ia = 0, ib = 0, ic = 0, id = 0;
++    LS allC; allC.init(T);
++    LS allP; allP.init(NPH * T);
++    for (int f = 0; f < 2; f++) { allC.merge(m_common[f][s]); allP.merge(m_phase[f][s]); }
++    std::vector<double> gBi, gCi;
++    if (!solveRidge(allC, lamRel, gBi)) gBi = deltaFilter(T);
++    std::vector<bool> pinAll(NPH);
++    for (int q = 0; q < NPH; q++) pinAll[q] = (m_slotN[0][s][q] + m_slotN[1][s][q]) < minPer * T;
++    if (!solveRidge(allP, lamRel, gCi, &pinAll)) gCi = deltaFilter(NPH * T);
++    LS poolAll; poolAll.init(T);
++    for (int f = 0; f < 2; f++) for (int s2 = 0; s2 < NS; s2++) poolAll.merge(m_common[f][s2]);
++    std::vector<double> gAi;
++    if (!solveRidge(poolAll, lamRel, gAi)) gAi = deltaFilter(T);
++    ia = sseOf(allC, gAi);
++    ib = sseOf(allC, gBi);
++    ic = sseOf(allP, gCi);
++
++    for (int f = 0; f < 2; f++)
++    {
++      const int e = 1 - f;   // fit on f, evaluate on e
++      c0 += sseOf(m_common[e][s], deltaFilter(T));
++      a += sseOf(m_common[e][s], gA[f]);
++      std::vector<double> gB, gC;
++      if (!solveRidge(m_common[f][s], lamRel, gB)) gB = deltaFilter(T);
++      bb += sseOf(m_common[e][s], gB);
++      std::vector<bool> pin(NPH);
++      for (int q = 0; q < NPH; q++) pin[q] = m_slotN[f][s][q] < minPer * T;
++      if (!solveRidge(m_phase[f][s], lamRel, gC, &pin)) gC = deltaFilter(NPH * T);
++      c += sseOf(m_phase[e][s], gC);
++      const int nc = (s == 0) ? NPH : NPH * NPH;
++      for (int q = 0; q < nc; q++)
++      {
++        const LS &tr = m_pair[f][s][q], &te = m_pair[e][s][q];
++        if (te.n == 0) continue;
++        std::vector<double> gD;
++        const int d = tr.dim;
++        if (tr.n < minPer * d || !solveRidge(tr, lamRel, gD))
++        {
++          // 표본 부족: C 해로 대체 (집합 포함 관계 유지)
++          gD.assign(d, 0);
++          if (s == 0) { for (int k = 0; k < T; k++) gD[k] = gC[q * T + k]; }
++          else
++          {
++            const int p0 = q / NPH, p1 = q % NPH;
++            for (int k = 0; k < T; k++) { gD[k] = gC[p0 * T + k]; gD[T + k] = gC[p1 * T + k]; }
++          }
++        }
++        dd += sseOf(te, gD);
++      }
++    }
++    // in-sample D
++    {
++      const int nc = (s == 0) ? NPH : NPH * NPH;
++      for (int q = 0; q < nc; q++)
++      {
++        LS lq; lq.init(m_pair[0][s][q].dim);
++        lq.merge(m_pair[0][s][q]); lq.merge(m_pair[1][s][q]);
++        if (lq.n == 0) continue;
++        std::vector<double> gD;
++        if (!solveRidge(lq, lamRel, gD)) gD = deltaFilter(lq.dim);
++        id += sseOf(lq, gD);
++      }
++    }
++    fprintf(fp, "%s %.0f %.6e %.6e %.6e %.6e %.6e %.6e %.6e | %.6e %.6e %.6e %.6e\n", sname[s], m_cnt[s], m_sseVtm[s], m_sseOwn[s],
++            c0, a, bb, c, dd, ia, ib, ic, id);
++  }
++  fprintf(fp, "# pair histogram (quarter-phase classes, px*4+py; bi: ph0*16+ph1)\n");
++  for (int s = 0; s < NS; s++)
++  {
++    fprintf(fp, "hist %s", sname[s]);
++    for (int q = 0; q < (s == 0 ? NPH : NPH * NPH); q++) fprintf(fp, " %.0f", m_pairHist[s][q]);
++    fprintf(fp, "\n");
++  }
++  for (int s = 1; s < NS; s++)
++  {
++    for (int dir = 0; dir < 2; dir++)
++    {
++      fprintf(fp, "dphase %s %s", sname[s], dir ? "ver" : "hor");
++      for (int q = 0; q < 16; q++) fprintf(fp, " %.0f", m_dphHist[s][dir][q]);
++      fprintf(fp, "\n");
++    }
++  }
++  fclose(fp);
++  m_numPics = 0;
++}
+diff --color -ruN a/source/Lib/EncoderLib/InterpOracle.h b/source/Lib/EncoderLib/InterpOracle.h
+--- a/source/Lib/EncoderLib/InterpOracle.h	1970-01-01 09:00:00.000000000 +0900
++++ b/source/Lib/EncoderLib/InterpOracle.h	2026-10-15 14:38:44.000000000 +0900
+@@ -0,0 +1,55 @@
++/* yvvyee: DCTIF 대비 최소제곱 오라클 보간 필터 통계 (stage 2 gate, 측정 전용) */
++#pragma once
++
++#include "CommonLib/Picture.h"
++#include <vector>
++#include <string>
++
++class InterPrediction;
++
++class InterpOracle
++{
++public:
++  static InterpOracle &get();
++  bool enabled() const { return m_enabled; }
++  void processPicture(Picture &pic, InterPrediction *interPred);
++  void finalize();
++  // 누적 통계 저장/병합 평가 (VTM_ORACLE_EVAL=out.txt, 인자=*.bin)
++  void dump(const std::string &path) const;
++  bool load(const std::string &path);
++  int evalFiles(int argc, char **argv);
++
++  static const int R = 2;                // post-filter radius (5x5)
++  static const int T = (2 * R + 1) * (2 * R + 1);
++  static const int NPH = 16;             // quarter-pel 2D phase classes
++
++  struct LS
++  {
++    int dim = 0;
++    std::vector<double> A, b;
++    double tt = 0, n = 0;
++    void init(int d) { dim = d; A.assign(d * d, 0); b.assign(d, 0); tt = 0; n = 0; }
++    void add(const double *x, const int *idx, int nnz, double t);
++    void merge(const LS &o);
++  };
++
++private:
++  InterpOracle();
++  ~InterpOracle();
++  bool m_enabled = false;
++  std::string m_out;
++  double m_lamRel = 1e-5, m_minPer = 20.0;
++  int m_foldShift = 7;
++  // strata: 0 uni, 1 bi without BDOF, 2 bi with BDOF
++  static const int NS = 3;
++  // [fold][stratum]
++  LS m_common[2][NS];          // 25-dim on averaged DCTIF patch (A, B)
++  LS m_phase[2][NS];           // uni: 16x25 slots (one slot active); bi: 16x25 joint (per-hypothesis own-phase filter)
++  std::vector<LS> m_pair[2][NS]; // bi: 256 pair classes, 50-dim; uni: 16 classes, 25-dim
++  double m_slotN[2][NS][NPH] = { { { 0 } } }; // phase 모형 슬롯별 표본 수
++  double m_sseVtm[NS] = { 0 }, m_sseOwn[NS] = { 0 }, m_cnt[NS] = { 0 };
++  double m_excl[8] = { 0 };    // 0 intra/ibc 1 ciip 2 geo 3 affine 4 bcw 5 wp 6 dmvr-applied(info) 7 altHpel(info)
++  double m_pairHist[NS][256] = { { 0 } };
++  double m_dphHist[NS][2][16] = { { { 0 } } };
++  int m_numPics = 0;
++};
+--- a/CMakeLists.txt	2020-12-01 02:50:22.000000000 +0900
++++ b/CMakeLists.txt	2026-10-15 14:31:11.000000000 +0900
+@@ -73,7 +73,7 @@
+ # bb_enable_warnings( gcc -Wno-unused-variable )
+ # bb_enable_warnings( gcc-4.8 warnings-as-errors -Wno-unused-variable )
+ # for gcc 8.2:
+-bb_enable_warnings( gcc warnings-as-errors -Wno-sign-compare -Wno-class-memaccess)
++bb_enable_warnings( gcc -Wno-sign-compare -Wno-class-memaccess)
+ 
+ if( XCODE )
+   bb_enable_warnings( clang warnings-as-errors

@@ -2,7 +2,7 @@
 # yvvyee: build NNInterpCuda + gpu_test. CPU reference NNInterp.cpp is compiled read-only from the VTM tree.
 set -e
 cd "$(dirname "$0")"
-VTM=/home/ywlee/SSD/dev/VVC/VTM-23.8_nn/source/Lib/CommonLib
+VTM=${VTM_TREE:?set VTM_TREE: patched VTM-23.8 tree}/source/Lib/CommonLib
 NVCC=/usr/local/cuda/bin/nvcc
 ARCH="${ARCH:--gencode arch=compute_120,code=sm_120 -gencode arch=compute_80,code=sm_80}"
 g++ -O3 -march=native -std=c++17 -I$VTM -c $VTM/NNInterp.cpp -o NNInterp.o

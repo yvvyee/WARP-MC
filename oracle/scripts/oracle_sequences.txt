@@ -1,0 +1,13 @@
+C BasketballDrill BasketballDrill_832x480_50
+C BQMall BQMall_832x480_60
+C PartyScene PartyScene_832x480_50
+C RaceHorsesC RaceHorses_832x480_30
+D BasketballPass BasketballPass_416x240_50
+D BQSquare BQSquare_416x240_60
+D BlowingBubbles BlowingBubbles_416x240_50
+D RaceHorses RaceHorses_416x240_30
+B BasketballDrive BasketballDrive_1920x1080_50
+B BQTerrace BQTerrace_1920x1080_60
+B Cactus Cactus_1920x1080_50
+B MarketPlace MarketPlace_1920x1080_60fps_10bit_420
+B RitualDance RitualDance_1920x1080_60fps_10bit_420
